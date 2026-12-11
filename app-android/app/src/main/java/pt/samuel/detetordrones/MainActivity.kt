@@ -1,11 +1,13 @@
 package pt.samuel.detetordrones
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,9 +24,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
+    private enum class NotificationBlock { APP, ALERT_CHANNEL }
+
+    private var notificationBlock by mutableStateOf<NotificationBlock?>(null)
     private val perms = arrayOf(
         Manifest.permission.BLUETOOTH_SCAN,
         Manifest.permission.BLUETOOTH_CONNECT,
@@ -33,6 +40,7 @@ class MainActivity : ComponentActivity() {
 
     private val ask = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (hasBt()) DetectorService.start(this)
+        refreshNotificationBlock()
     }
 
     private fun hasBt() = listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
@@ -49,12 +57,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshNotificationBlock()
+    }
+
+    private fun refreshNotificationBlock() {
+        val manager = getSystemService(NotificationManager::class.java)
+        notificationBlock = when {
+            !manager.areNotificationsEnabled() -> NotificationBlock.APP
+            manager.getNotificationChannel(DetectorService.CH_ALERT)?.importance ==
+                NotificationManager.IMPORTANCE_NONE -> NotificationBlock.ALERT_CHANNEL
+            else -> null
+        }
+    }
+
+    private fun openNotificationSettings(block: NotificationBlock) {
+        val intent = when (block) {
+            NotificationBlock.APP -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            NotificationBlock.ALERT_CHANNEL -> Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, DetectorService.CH_ALERT)
+        }
+        startActivity(intent.putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+    }
+
     @Composable
     private fun Screen() {
         val conn by Repo.conn.collectAsState()
         val status by Repo.status.collectAsState()
         val alerts by Repo.alerts.collectAsState()
         var open by remember { mutableStateOf<Ev?>(null) }
+        val scope = rememberCoroutineScope()
+        var exporting by remember { mutableStateOf(false) }
+        var exportFailed by remember { mutableStateOf(false) }
 
         Column(Modifier.fillMaxSize().padding(16.dp)) {
             Text("Detetor de Drones", fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -62,11 +97,35 @@ class MainActivity : ComponentActivity() {
             StatusCard(conn, status)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { Report.share(this@MainActivity) }) { Text("Relatório PDF") }
+                Button(enabled = !exporting, onClick = {
+                    if (exporting) return@Button
+                    exporting = true
+                    exportFailed = false
+                    scope.launch {
+                        try {
+                            val file = Report.createPdf(applicationContext)
+                            Report.share(this@MainActivity, file)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w("DetetorDrones", "Falha ao preparar ou partilhar o relatório", error)
+                            exportFailed = true
+                        } finally {
+                            exporting = false
+                        }
+                    }
+                }) { Text("Relatório PDF") }
                 OutlinedButton(onClick = {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 }) { Text("Bateria") }
                 OutlinedButton(onClick = { DetectorService.forget(this@MainActivity) }) { Text("Procurar") }
+            }
+            if (exporting) Text("A preparar o relatório…")
+            if (exportFailed) {
+                Text(
+                    "Não foi possível preparar ou partilhar o relatório. Tenta novamente.",
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
             Spacer(Modifier.height(12.dp))
             Text("Alertas (${alerts.size})", fontWeight = FontWeight.Bold)
@@ -101,6 +160,10 @@ class MainActivity : ComponentActivity() {
                          else "Hora do detetor: por confirmar (acerta-se ao ligar)",
                         fontSize = 13.sp,
                         color = if (st.optBoolean("time_ok")) Color.Unspecified else Color(0xFFFFB74D))
+                }
+                notificationBlock?.let { block ->
+                    Text("As notificações de alerta estão desativadas.", color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { openNotificationSettings(block) }) { Text("Definições de notificações") }
                 }
             }
         }
