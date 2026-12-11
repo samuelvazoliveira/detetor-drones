@@ -251,7 +251,7 @@ class MainActivity : ComponentActivity() {
                             onNotifications = ::notificationsAction,
                             onRetryConnection = {
                                 perform("Não foi possível iniciar a ligação ao detetor.") {
-                                    DetectorService.retry(this)
+                                    DetectorService.retry(this@MainActivity)
                                 }
                             },
                             onHistory = { showingHistory = true },
