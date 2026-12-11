@@ -93,6 +93,21 @@ class EventDb(ctx: Context) : SQLiteOpenHelper(ctx, "eventos.db", null, 1) {
 
     fun alerts(limit: Int = 500) = query("kind='alert'", arrayOf(), "ts DESC", limit)
     fun alertsAsc(limit: Int) = query("kind='alert'", arrayOf(), "ts ASC, rid ASC", limit)
+
+    internal fun alertBatch(window: HistoryWindow?, before: HistoryCursor?, limit: Int): List<Ev> {
+        val conditions = mutableListOf("kind='alert'")
+        val args = mutableListOf<String>()
+        if (window != null) {
+            conditions += "time_ok=1 AND ts>=? AND ts<?"
+            args += listOf(window.start.toString(), window.end.toString())
+        }
+        if (before != null) {
+            conditions += "(ts<? OR (ts=? AND rid<?))"
+            args += listOf(before.timestamp.toString(), before.timestamp.toString(), before.id.toString())
+        }
+        return query(conditions.joinToString(" AND "), args.toTypedArray(), "ts DESC, rid DESC", limit)
+    }
+
     fun track(droneId: String, from: Double, to: Double) =
         query("kind='track' AND drone_id=? AND ts BETWEEN ? AND ?",
             arrayOf(droneId, from.toString(), to.toString()), "ts ASC", 5000)
