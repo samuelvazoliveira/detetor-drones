@@ -14,7 +14,7 @@ Foco: **drones comerciais**. FPV e caseiros ficam para depois.
 |---|---|
 | `firmware/` | ESP32-S3: Remote ID (Wi-Fi beacon + NAN, Bluetooth 4 e 5 Long Range), pista de drones por Wi-Fi (TELLO-, DJI, Parrot…), varrimento low-cost de 2,4 e 5,8 GHz. Guarda o histórico e serve a app por Bluetooth (Nordic UART). |
 | `app-android/` | App: liga-se sozinha ao detetor, alertas com o ecrã desligado, histórico, mapa do drone e do piloto, relatório PDF. |
-| `.github/workflows/` | Compila tudo no GitHub (APK assinado + firmware `.bin`), corre os testes e publica na release **ultima**. |
+| `.github/workflows/` | Valida os pull requests. Em `main`, publica o APK com assinatura fixa e o firmware `.bin` na release **ultima** após passarem as compilações e os testes. |
 | `pi/` | ⚠️ Obsoleto (versão antiga com Raspberry Pi). Fica só como referência. |
 
 ## Descarregar (sem compilar nada)
@@ -38,13 +38,20 @@ Linhas JSON terminadas em `\n`.
 - App → S3: `{"cmd":"time","epoch":…}`, `{"cmd":"hist","since":N,"limit":300}`, `{"cmd":"status"}`
 - S3 → App: `alert`, `track`, `hist`, `hist_end`, `status`
 
-## Estado (23/11/2026)
-- ✅ Parser de Remote ID testado (beacon, NAN, BLE 4, BLE 5); corre no CI
-- ✅ FW 3.0 no S3 + app: liga, acerta a hora, histórico persistente; teste com hotspot "TELLO-TESTE" deu alerta no telemóvel
-- ✅ APK com chave fixa (GitHub Secrets)
-- 🟡 FW 3.1: varrimento nRF24 (2400–2525 MHz) + RX5808 (5645–5945 MHz). Compila, mas falta testar com as peças. Por agora só mede, ainda sem alertas
-- ⏳ Regras "provável DJI (rádio)": dependem dos registos com o Mini 5 Pro ligado
-- ⏳ Teste com drone real com Remote ID; montagem na caixa; alcance do Bluetooth no exterior
+## Estado do projeto
+
+- **Firmware 3.8 e app Android 1.4.** A app recebe alertas, sincroniza a hora e recupera o histórico por Bluetooth. O teste inicial com o hotspot `TELLO-TESTE` confirmou um alerta Wi-Fi no telemóvel.
+- **Remote ID.** O CI testa o parser com tramas sintéticas de Wi-Fi beacon, Wi-Fi NAN, BLE 4 e BLE 5 e confirma que uma trama inválida é rejeitada.
+- **Indícios de Wi-Fi e rádio.** O firmware inclui um alerta experimental de provável drone DJI por rádio. A app permite marcar alertas Wi-Fi como «Não é drone» e guarda essa escolha no telemóvel e no detetor.
+- **Relatório PDF.** Distingue os indícios de rádio e Wi-Fi dos registos de Remote ID. Se houver mais de 5.000 alertas no histórico, o PDF indica que a exportação é parcial.
+
+## Validação em equipamento real
+
+Falta registar os resultados destes ensaios com as versões acima.
+
+- [ ] Confirmar o percurso completo com um drone que emita Remote ID, da receção no ESP32-S3 ao alerta, histórico e PDF na app.
+- [ ] Validar a ligação Bluetooth no exterior com o detetor montado na caixa, incluindo alertas com o ecrã bloqueado e recuperação do histórico após perda de ligação.
+- [ ] Verificar o arranque com os módulos de rádio opcionais e registar falsos positivos em condições normais de utilização.
 
 ## Limites
 - Drones C0 (<250 g) e caseiros podem não emitir Remote ID. Para esses fica só o rádio, que deteta atividade mas não identifica o drone nem o piloto.

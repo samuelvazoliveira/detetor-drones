@@ -13,6 +13,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -27,6 +28,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.UUID
@@ -48,6 +51,8 @@ class DetectorService : Service() {
         const val CH_SERVICE = "servico"
         const val TAG = "Detetor"
         var instance: DetectorService? = null
+        private val historySync = MutableStateFlow(false)
+        val historySyncActive = historySync.asStateFlow()
 
         /** Diz ao detetor para nunca mais avisar por este id (ex.: rede Wi-Fi de um vizinho). */
         fun ignore(ctx: Context, id: String) {
@@ -60,6 +65,11 @@ class DetectorService : Service() {
             ctx.startForegroundService(Intent(ctx, DetectorService::class.java))
         }
 
+        fun retry(ctx: Context) {
+            val service = instance
+            if (service == null) start(ctx) else service.retryNow()
+        }
+
         fun forget(ctx: Context) {
             ctx.getSharedPreferences("cfg", 0).edit().remove("addr").apply()
             ctx.stopService(Intent(ctx, DetectorService::class.java))
@@ -68,9 +78,14 @@ class DetectorService : Service() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val retryConnection = Runnable { connectOrScan() }
+    private val setupTimeout = Runnable { reconnect("Tempo excedido ao preparar a ligação GATT") }
+    private val historyTimeout = Runnable { if (instance === this) historySync.value = false }
     private lateinit var prefs: SharedPreferences
     private var gatt: BluetoothGatt? = null
-    private var scanning = false
+    private var discoveryStarted = false
+    private var subscribed = false
+    private var activeScan: ScanCallback? = null
     private val rx = ByteArrayOutputStream()
     private val writeQueue = ArrayDeque<ByteArray>()
     private var writing = false
@@ -93,11 +108,13 @@ class DetectorService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
 
     override fun onDestroy() {
-        instance = null
+        handler.removeCallbacksAndMessages(null)
         stopScan()
-        gatt?.close()
-        gatt = null
-        setConn("Desligado")
+        closeGatt()
+        if (instance === this) {
+            instance = null
+            Repo.conn.value = "Desligado"
+        }
         super.onDestroy()
     }
 
@@ -105,87 +122,166 @@ class DetectorService : Service() {
     private fun adapter() = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
     private fun connectOrScan() {
+        if (instance !== this || gatt != null || activeScan != null) return
         val a = adapter()
         if (a == null || !a.isEnabled) {
             setConn("Bluetooth desligado")
-            handler.postDelayed({ connectOrScan() }, 10_000)
+            scheduleReconnect(10_000)
             return
         }
         val addr = prefs.getString("addr", null)
         if (addr != null) connect(a.getRemoteDevice(addr), auto = true) else scan()
     }
 
-    private val scanCb = object : ScanCallback() {
-        override fun onScanResult(type: Int, r: ScanResult) {
-            stopScan()
-            prefs.edit().putString("addr", r.device.address).apply()
-            connect(r.device, auto = false)
-        }
+    private fun scheduleReconnect(delayMillis: Long = 3_000) {
+        handler.removeCallbacks(retryConnection)
+        handler.postDelayed(retryConnection, delayMillis)
+    }
+
+    private fun retryNow() {
+        if (instance !== this || subscribed) return
+        handler.removeCallbacks(retryConnection)
+        stopScan()
+        if (gatt != null) closeGatt()
+        connectOrScan()
     }
 
     private fun scan() {
-        val s = adapter().bluetoothLeScanner ?: return
         setConn("À procura do detetor…")
+        val scanner = adapter()?.bluetoothLeScanner
+        if (scanner == null) {
+            scheduleReconnect()
+            return
+        }
         val filters = listOf(
             ScanFilter.Builder().setServiceUuid(ParcelUuid(NUS)).build(),
             ScanFilter.Builder().setDeviceName(NAME).build(),
         )
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
-        s.startScan(filters, settings, scanCb)
-        scanning = true
+        val callback = object : ScanCallback() {
+            override fun onScanResult(type: Int, result: ScanResult) {
+                handler.post {
+                    if (instance !== this@DetectorService || activeScan !== this) return@post
+                    stopScan()
+                    prefs.edit().putString("addr", result.device.address).apply()
+                    connect(result.device, auto = false)
+                }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                handler.post {
+                    if (instance !== this@DetectorService || activeScan !== this) return@post
+                    activeScan = null
+                    Log.w(TAG, "Falha na procura Bluetooth: $errorCode")
+                    scheduleReconnect()
+                }
+            }
+        }
+        activeScan = callback
+        scanner.startScan(filters, settings, callback)
     }
 
     private fun stopScan() {
-        if (scanning) adapter()?.bluetoothLeScanner?.stopScan(scanCb)
-        scanning = false
+        val callback = activeScan ?: return
+        activeScan = null
+        adapter()?.bluetoothLeScanner?.stopScan(callback)
     }
 
     private fun connect(dev: BluetoothDevice, auto: Boolean) {
         // autoConnect=true: o Android liga sozinho quando o detetor volta a estar ao alcance
+        closeGatt()
         setConn(if (auto) "À espera do detetor (fora de alcance?)" else "A ligar…")
-        gatt?.close()
         gatt = dev.connectGatt(this, auto, gattCb, BluetoothDevice.TRANSPORT_LE)
+        if (gatt == null) reconnect("A ligação GATT não foi iniciada")
+    }
+
+    private fun closeGatt() {
+        val previous = gatt
+        gatt = null
+        discoveryStarted = false
+        subscribed = false
+        handler.removeCallbacks(setupTimeout)
+        setHistorySync(false)
+        writeQueue.clear()
+        writing = false
+        rx.reset()
+        if (instance === this) Repo.status.value = null
+        previous?.close()
+    }
+
+    private fun reconnect(reason: String? = null) {
+        if (instance !== this) return
+        reason?.let { Log.w(TAG, it) }
+        closeGatt()
+        setConn("Desligado")
+        scheduleReconnect()
+    }
+
+    private fun withCurrentGatt(g: BluetoothGatt, action: () -> Unit) {
+        handler.post { if (instance === this && gatt === g) action() }
+    }
+
+    private fun discoverServices(g: BluetoothGatt) {
+        if (discoveryStarted) return
+        discoveryStarted = true
+        if (!g.discoverServices()) reconnect("A descoberta de serviços GATT não foi iniciada")
     }
 
     private val gattCb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) {
-            handler.post {
-                if (state == BluetoothProfile.STATE_CONNECTED) {
+            withCurrentGatt(g) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    reconnect("Falha na ligação GATT: $status")
+                } else if (state == BluetoothProfile.STATE_CONNECTED) {
+                    if (subscribed || handler.hasCallbacks(setupTimeout)) return@withCurrentGatt
                     setConn("Ligado: a preparar…")
-                    g.requestMtu(247)
+                    handler.postDelayed(setupTimeout, 15_000)
+                    if (!g.requestMtu(247)) discoverServices(g)
                 } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                    setConn("Desligado")
-                    writeQueue.clear(); writing = false; rx.reset()
-                    g.close()
-                    if (gatt === g) gatt = null
-                    handler.postDelayed({ if (gatt == null) connectOrScan() }, 3000)
+                    reconnect()
                 }
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            g.discoverServices()
+            withCurrentGatt(g) { discoverServices(g) }
         }
 
+        @Suppress("DEPRECATION")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val tx = g.getService(NUS)?.getCharacteristic(TX)
-            if (tx == null) {
-                Log.w(TAG, "serviço NUS não encontrado"); g.disconnect(); return
-            }
-            g.setCharacteristicNotification(tx, true)
-            val d = tx.getDescriptor(CCCD) ?: return
-            if (Build.VERSION.SDK_INT >= 33) {
-                g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                @Suppress("DEPRECATION")
-                d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                g.writeDescriptor(d)
+            withCurrentGatt(g) {
+                val service = g.getService(NUS)
+                val tx = service?.getCharacteristic(TX)
+                val rx = service?.getCharacteristic(RX)
+                val descriptor = tx?.getDescriptor(CCCD)
+                if (status != BluetoothGatt.GATT_SUCCESS || tx == null || rx == null || descriptor == null) {
+                    reconnect("O detetor não disponibilizou as notificações GATT")
+                    return@withCurrentGatt
+                }
+                if (!g.setCharacteristicNotification(tx, true)) {
+                    reconnect("Falha ao ativar as notificações GATT")
+                    return@withCurrentGatt
+                }
+                val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                val started = if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    descriptor.value = value
+                    g.writeDescriptor(descriptor)
+                }
+                if (!started) reconnect("A subscrição das notificações GATT não foi iniciada")
             }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            handler.post {
+            withCurrentGatt(g) {
+                if (d.uuid != CCCD || d.characteristic?.uuid != TX || subscribed) return@withCurrentGatt
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    reconnect("Falha na subscrição das notificações GATT: $status")
+                    return@withCurrentGatt
+                }
+                handler.removeCallbacks(setupTimeout)
+                subscribed = true
                 setConn("Ligado")
                 send(JSONObject().put("cmd", "time").put("epoch", System.currentTimeMillis() / 1000.0))
                 getSharedPreferences("cfg", 0).getStringSet("ignored", emptySet())!!.forEach {
@@ -196,48 +292,67 @@ class DetectorService : Service() {
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            handler.post { onBytes(value) }
+            if (c.uuid != TX) return
+            val data = value.copyOf()
+            withCurrentGatt(g) { onBytes(data) }
         }
 
         @Deprecated("Android 12")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            if (Build.VERSION.SDK_INT < 33) {
+            if (Build.VERSION.SDK_INT < 33 && c.uuid == TX) {
                 @Suppress("DEPRECATION")
-                val v = c.value ?: return
-                handler.post { onBytes(v) }
+                val data = c.value?.copyOf() ?: return
+                withCurrentGatt(g) { onBytes(data) }
             }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            handler.post { writing = false; pump() }
+            withCurrentGatt(g) {
+                if (c.uuid != RX) return@withCurrentGatt
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    reconnect("Falha no envio GATT: $status")
+                } else {
+                    writing = false
+                    pump()
+                }
+            }
         }
     }
 
     // ------------------------------------------------------------------ envio
     fun send(o: JSONObject) {
+        if (instance !== this || !subscribed) return
         writeQueue.addLast((o.toString() + "\n").toByteArray())
         pump()
     }
 
+    @Suppress("DEPRECATION")
     private fun pump() {
         if (writing || writeQueue.isEmpty()) return
         val g = gatt ?: return
         val ch = g.getService(NUS)?.getCharacteristic(RX) ?: return
         val data = writeQueue.removeFirst()
         writing = true
-        if (Build.VERSION.SDK_INT >= 33) {
-            g.writeCharacteristic(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        val started = if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
         } else {
-            @Suppress("DEPRECATION")
             ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            @Suppress("DEPRECATION")
             ch.value = data
-            @Suppress("DEPRECATION")
             g.writeCharacteristic(ch)
         }
+        if (!started) reconnect("O envio GATT não foi iniciado")
+    }
+
+    private fun setHistorySync(active: Boolean) {
+        handler.removeCallbacks(historyTimeout)
+        if (instance !== this) return
+        historySync.value = active
+        if (active) handler.postDelayed(historyTimeout, 30_000)
     }
 
     private fun requestHistory() {
+        if (!subscribed) return
+        setHistorySync(true)
         send(JSONObject().put("cmd", "hist").put("since", prefs.getLong("last_id", 0)).put("limit", 300))
     }
 
@@ -271,6 +386,7 @@ class DetectorService : Service() {
                 notifyAlert("Ainda presente: ${e.title}", e, "Há ${min} min ${sec} s por perto")
             }
             "hist" -> {
+                setHistorySync(true)
                 val e = Ev.from(m)
                 if (Repo.db.insert(e) && e.kind == "alert") histNewAlerts++
                 if (e.rid > prefs.getLong("last_id", 0)) prefs.edit().putLong("last_id", e.rid).apply()
@@ -281,7 +397,7 @@ class DetectorService : Service() {
                     histNewAlerts = 0
                 }
                 Repo.refresh()
-                if (m.optBoolean("more")) requestHistory()
+                if (m.optBoolean("more")) requestHistory() else setHistorySync(false)
             }
             "status" -> {
                 Repo.status.value = m
