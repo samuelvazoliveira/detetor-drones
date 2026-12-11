@@ -41,9 +41,13 @@ fun titleFor(e: Ev): String {
         return "Provável drone (Wi-Fi): $name"
     }
     if (e.isRf) {
-        if (d.optString("pattern") == "dji_like") return "Provável drone DJI (rádio ${d.optString("band")})"
-        val what = if (d.optString("pattern") == "hopping") "comando FPV" else "vídeo FPV"
-        return "Rádio: $what em ${d.optString("band")}"
+        val band = d.optString("band")
+        return when (d.optString("pattern")) {
+            "dji_like" -> "Provável drone DJI (rádio $band)"
+            "hopping" -> "Rádio: comando FPV em $band"
+            "video" -> "Rádio: vídeo FPV em $band"
+            else -> "Atividade de rádio em $band"
+        }
     }
     val parts = mutableListOf("Drone ${e.droneId ?: "?"}")
     d.optString("eu_class_txt").takeIf { it.isNotEmpty() && it != "null" }?.let { parts += it }
@@ -88,7 +92,7 @@ class EventDb(ctx: Context) : SQLiteOpenHelper(ctx, "eventos.db", null, 1) {
     }
 
     fun alerts(limit: Int = 500) = query("kind='alert'", arrayOf(), "ts DESC", limit)
-    fun alertsAsc(limit: Int = 5000) = query("kind='alert'", arrayOf(), "ts ASC", limit)
+    fun alertsAsc(limit: Int) = query("kind='alert'", arrayOf(), "ts ASC, rid ASC", limit)
     fun track(droneId: String, from: Double, to: Double) =
         query("kind='track' AND drone_id=? AND ts BETWEEN ? AND ?",
             arrayOf(droneId, from.toString(), to.toString()), "ts ASC", 5000)
