@@ -11,8 +11,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Gera um relatório PDF com todos os alertas, pronto a anexar a uma queixa, e abre a partilha. */
+/** Gera um relatório PDF a partir do histórico de alertas e abre a partilha. */
 object Report {
+    private const val MAX_ALERTS = 5000
     private val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("pt", "PT"))
 
     fun when_(e: Ev): String = fmt.format(Date((e.ts * 1000).toLong())) +
@@ -32,10 +33,19 @@ object Report {
             return out
         }
         if (e.isRf) {
+            val pattern = when (d.optString("pattern")) {
+                "dji_like" -> "compatível com DJI"
+                "hopping" -> "saltos de frequência (comando FPV)"
+                "video" -> "portadora larga (vídeo FPV)"
+                else -> "desconhecido"
+            }
             out += "Tipo: atividade de rádio (sem identificação)"
-            out += "Banda: ${d.optString("band")} · padrão: " +
-                if (d.optString("pattern") == "hopping") "saltos de frequência (comando FPV)" else "portadora larga (vídeo FPV)"
-            out += "Pico: ${d.optString("peak_mhz")} MHz, ${d.optString("peak_db")} dB acima do ruído"
+            out += "Banda: ${d.optString("band")} · padrão: $pattern"
+            val frequency = d.optString("peak_mhz").ifEmpty { d.optString("mhz") }
+            if (frequency.isNotEmpty()) {
+                val aboveNoise = d.optString("peak_db").takeIf { it.isNotEmpty() }?.let { ", $it dB acima do ruído" }.orEmpty()
+                out += "Pico: $frequency MHz$aboveNoise"
+            }
             return out
         }
         out += "Identificação (Remote ID): ${e.droneId}"
@@ -62,7 +72,8 @@ object Report {
     }
 
     fun share(ctx: Context) {
-        val alerts = Repo.db.alertsAsc()
+        val entries = Repo.db.alertsAsc(MAX_ALERTS + 1)
+        val alerts = entries.take(MAX_ALERTS)
         val doc = PdfDocument()
         val W = 595; val H = 842; val M = 40
         val title = Paint().apply { textSize = 16f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
@@ -95,13 +106,18 @@ object Report {
         }
 
         newPage()
-        line("Relatório de sobrevoos de drones", title, 6f)
-        line("Gerado em ${fmt.format(Date())} · ${alerts.size} alerta(s)", body)
+        line("Relatório de alertas do detetor", title, 6f)
+        line("Gerado em ${fmt.format(Date())} · ${alerts.size} alerta(s) incluído(s)", body)
+        if (entries.size > MAX_ALERTS) {
+            line("Relatório parcial. Inclui os primeiros ${alerts.size} alertas por ordem cronológica. " +
+                "Há outros alertas no histórico.", head)
+        }
         Repo.status.value?.optJSONArray("home")?.let { h ->
             if (!h.isNull(0)) line("Local monitorizado: ${h.optDouble(0)}, ${h.optDouble(1)}", body)
         }
         line("Sistema passivo: só recebe as emissões Remote ID (Reg. (UE) 2019/945) e mede atividade de rádio. " +
-            "Nunca transmite para os drones nem interfere com eles.", body, 10f)
+            "Nunca transmite para os drones nem interfere com eles.", body)
+        line("Os alertas de Wi-Fi e de rádio são indícios. Os registos de Remote ID apresentam a identificação disponível.", body, 10f)
 
         alerts.forEachIndexed { i, e ->
             line("${i + 1}. ${e.title}", head, 2f)
