@@ -6,16 +6,27 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** Gera um relatório PDF com todos os alertas, pronto a anexar a uma queixa, e abre a partilha. */
+/** Gera um relatório PDF a partir do histórico de alertas e abre a partilha. */
 object Report {
-    private val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("pt", "PT"))
+    private const val MAX_ALERTS = 5000
+    private val dateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss", Locale.forLanguageTag("pt-PT"))
+        .withZone(ZoneId.systemDefault())
+    private val fileDateFormat = DateTimeFormatter.ofPattern("yyyyMMdd-HHmm", Locale.ROOT)
 
-    fun when_(e: Ev): String = fmt.format(Date((e.ts * 1000).toLong())) +
+    private fun timeAt(seconds: Double): String = dateFormat.format(Instant.ofEpochMilli((seconds * 1000).toLong()))
+
+    fun when_(e: Ev): String = timeAt(e.ts) +
         if (e.timeOk) "" else " (hora do detetor por confirmar)"
 
     fun mapsLink(lat: String, lon: String) = "https://maps.google.com/?q=$lat,$lon"
@@ -32,10 +43,19 @@ object Report {
             return out
         }
         if (e.isRf) {
+            val pattern = when (d.optString("pattern")) {
+                "dji_like" -> "compatível com DJI"
+                "hopping" -> "saltos de frequência (comando FPV)"
+                "video" -> "portadora larga (vídeo FPV)"
+                else -> "desconhecido"
+            }
             out += "Tipo: atividade de rádio (sem identificação)"
-            out += "Banda: ${d.optString("band")} · padrão: " +
-                if (d.optString("pattern") == "hopping") "saltos de frequência (comando FPV)" else "portadora larga (vídeo FPV)"
-            out += "Pico: ${d.optString("peak_mhz")} MHz, ${d.optString("peak_db")} dB acima do ruído"
+            out += "Banda: ${d.optString("band")} · padrão: $pattern"
+            val frequency = d.optString("peak_mhz").ifEmpty { d.optString("mhz") }
+            if (frequency.isNotEmpty()) {
+                val aboveNoise = d.optString("peak_db").takeIf { it.isNotEmpty() }?.let { ", $it dB acima do ruído" }.orEmpty()
+                out += "Pico: $frequency MHz$aboveNoise"
+            }
             return out
         }
         out += "Identificação (Remote ID): ${e.droneId}"
@@ -54,16 +74,38 @@ object Report {
         if (track.isNotEmpty()) {
             val hs = track.mapNotNull { if (it.data.has("h")) it.data.optDouble("h") else null }
             val ds = track.mapNotNull { if (it.data.has("dist_m")) it.data.optInt("dist_m") else null }
-            out += "Trajeto: ${track.size} posições até ${fmt.format(Date((track.last().ts * 1000).toLong()))}" +
+            out += "Trajeto: ${track.size} posições até ${timeAt(track.last().ts)}" +
                 (hs.maxOrNull()?.let { " · altura máx. %.0f m".format(it) } ?: "") +
                 (ds.minOrNull()?.let { " · mais perto de casa: $it m" } ?: "")
         }
         return out
     }
 
-    fun share(ctx: Context) {
-        val alerts = Repo.db.alertsAsc()
-        val doc = PdfDocument()
+    suspend fun createPdf(ctx: Context): File = withContext(Dispatchers.IO) {
+        val dir = File(ctx.cacheDir, "relatorios").apply { mkdirs() }
+        val stamp = fileDateFormat.format(LocalDateTime.now())
+        val file = File.createTempFile("relatorio-drones-$stamp-", ".pdf", dir)
+        var complete = false
+        try {
+            val doc = PdfDocument()
+            try {
+                render(doc)
+                file.outputStream().use(doc::writeTo)
+            } finally {
+                doc.close()
+            }
+            ensureActive()
+            complete = true
+            file
+        } finally {
+            if (!complete) file.delete()
+        }
+    }
+
+    private suspend fun render(doc: PdfDocument) {
+        val exportContext = currentCoroutineContext()
+        val entries = Repo.db.alertsAsc(MAX_ALERTS + 1)
+        val alerts = entries.take(MAX_ALERTS)
         val W = 595; val H = 842; val M = 40
         val title = Paint().apply { textSize = 16f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
         val head = Paint().apply { textSize = 11f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
@@ -72,12 +114,19 @@ object Report {
         var page: PdfDocument.Page? = null
         var y = 0f
 
+        fun finishPage() {
+            val current = page ?: return
+            page = null
+            doc.finishPage(current)
+        }
+
         fun newPage() {
-            page?.let { doc.finishPage(it) }
+            finishPage()
             pageNo++
-            page = doc.startPage(PdfDocument.PageInfo.Builder(W, H, pageNo).create())
+            val next = doc.startPage(PdfDocument.PageInfo.Builder(W, H, pageNo).create())
+            page = next
             y = M.toFloat()
-            page!!.canvas.drawText("Detetor de Drones · relatório · página $pageNo", M.toFloat(), (H - 20).toFloat(), body)
+            next.canvas.drawText("Detetor de Drones · relatório · página $pageNo", M.toFloat(), (H - 20).toFloat(), body)
         }
 
         fun line(text: String, p: Paint, gap: Float = 4f) {
@@ -94,27 +143,34 @@ object Report {
             y += gap
         }
 
-        newPage()
-        line("Relatório de sobrevoos de drones", title, 6f)
-        line("Gerado em ${fmt.format(Date())} · ${alerts.size} alerta(s)", body)
-        Repo.status.value?.optJSONArray("home")?.let { h ->
-            if (!h.isNull(0)) line("Local monitorizado: ${h.optDouble(0)}, ${h.optDouble(1)}", body)
-        }
-        line("Sistema passivo: só recebe as emissões Remote ID (Reg. (UE) 2019/945) e mede atividade de rádio. " +
-            "Nunca transmite para os drones nem interfere com eles.", body, 10f)
+        try {
+            newPage()
+            line("Relatório de alertas do detetor", title, 6f)
+            line("Gerado em ${dateFormat.format(Instant.now())} · ${alerts.size} alerta(s) incluído(s)", body)
+            if (entries.size > MAX_ALERTS) {
+                line("Relatório parcial. Inclui os primeiros ${alerts.size} alertas por ordem cronológica. " +
+                    "Há outros alertas no histórico.", head)
+            }
+            Repo.status.value?.optJSONArray("home")?.let { h ->
+                if (!h.isNull(0)) line("Local monitorizado: ${h.optDouble(0)}, ${h.optDouble(1)}", body)
+            }
+            line("Sistema passivo: só recebe as emissões Remote ID (Reg. (UE) 2019/945) e mede atividade de rádio. " +
+                "Nunca transmite para os drones nem interfere com eles.", body)
+            line("Os alertas de Wi-Fi e de rádio são indícios. Os registos de Remote ID apresentam a identificação disponível.", body, 10f)
 
-        alerts.forEachIndexed { i, e ->
-            line("${i + 1}. ${e.title}", head, 2f)
-            lines(e).forEach { line(it, body, 0f) }
-            y += 8f
+            alerts.forEachIndexed { i, e ->
+                exportContext.ensureActive()
+                line("${i + 1}. ${e.title}", head, 2f)
+                lines(e).forEach { line(it, body, 0f) }
+                y += 8f
+            }
+        } finally {
+            finishPage()
         }
-        page?.let { doc.finishPage(it) }
+    }
 
-        val dir = File(ctx.cacheDir, "relatorios").apply { mkdirs() }
-        val f = File(dir, "relatorio-drones-${SimpleDateFormat("yyyyMMdd-HHmm", Locale.ROOT).format(Date())}.pdf")
-        f.outputStream().use { doc.writeTo(it) }
-        doc.close()
-        val uri = FileProvider.getUriForFile(ctx, "pt.samuel.detetordrones.files", f)
+    fun share(ctx: Context, file: File) {
+        val uri = FileProvider.getUriForFile(ctx, "pt.samuel.detetordrones.files", file)
         ctx.startActivity(Intent.createChooser(
             Intent(Intent.ACTION_SEND).setType("application/pdf")
                 .putExtra(Intent.EXTRA_STREAM, uri)

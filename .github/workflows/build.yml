@@ -2,34 +2,46 @@ name: Compilar tudo
 
 on:
   push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   app-android:
     runs-on: ubuntu-latest
+    env:
+      ASSINAR_APK: ${{ github.repository == 'samuelvazoliveira/detetor-drones' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.10.2" }
-      - name: Chave de assinatura (se existir nos Secrets)
-        env: { KS: "${{ secrets.KEYSTORE_B64 }}" }
+      - name: Preparar a chave fixa
+        if: env.ASSINAR_APK == 'true'
+        env:
+          KS: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          if [ -n "$KS" ]; then
-            echo "$KS" | base64 -d > "$RUNNER_TEMP/detetor.jks"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/detetor.jks" >> "$GITHUB_ENV"
-            echo "A usar a chave fixa"
-          else
-            echo "Sem chave fixa: assinatura de debug aleatória"
+          if [ -z "$KS" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Falta configurar KEYSTORE_B64 ou KEYSTORE_PASSWORD para assinar o APK oficial."
+            exit 1
           fi
+          base64 --decode <<< "$KS" > "$RUNNER_TEMP/detetor.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/detetor.jks" >> "$GITHUB_ENV"
       - name: Compilar APK
-        env: { KEYSTORE_PASSWORD: "${{ secrets.KEYSTORE_PASSWORD }}" }
+        env:
+          KEYSTORE_PASSWORD: ${{ env.ASSINAR_APK == 'true' && secrets.KEYSTORE_PASSWORD || '' }}
         run: gradle -p app-android assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: app-detetor-drones
           path: app-android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
   firmware:
     runs-on: ubuntu-latest
@@ -38,6 +50,7 @@ jobs:
       matrix: { env: [s3] }   # c5 fora da compra atual
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: pip install platformio
@@ -49,18 +62,20 @@ jobs:
           B=firmware/.pio/build/${{ matrix.env }}
           CHIP=$([ "${{ matrix.env }}" = s3 ] && echo esp32s3 || echo esp32c5)
           BOOTAPP=$(find ~/.platformio -name boot_app0.bin | head -1)
-          python -m esptool --chip $CHIP merge_bin -o $B/detetor-${{ matrix.env }}-completo.bin \
-            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 $BOOTAPP 0x10000 $B/firmware.bin
-          ls -la $B/*.bin
+          python -m esptool --chip "$CHIP" merge_bin -o "$B/detetor-${{ matrix.env }}-completo.bin" \
+            0x0 "$B/bootloader.bin" 0x8000 "$B/partitions.bin" 0xe000 "$BOOTAPP" 0x10000 "$B/firmware.bin"
+          ls -la "$B"/*.bin
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ matrix.env }}
           path: firmware/.pio/build/${{ matrix.env }}/detetor-*-completo.bin
+          if-no-files-found: error
 
   firmware-testes:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - name: Testar o parser de Remote ID no PC
         run: |
           git clone -q https://github.com/opendroneid/opendroneid-core-c.git /tmp/odid
@@ -75,6 +90,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - run: pip install pytest pyserial
@@ -82,8 +98,8 @@ jobs:
 
   publicar:
     # Põe o APK e o firmware como ficheiros diretos em Releases → "ultima"
-    needs: [app-android, firmware]
-    if: github.ref == 'refs/heads/main'
+    needs: [app-android, firmware, firmware-testes, pi-testes]
+    if: github.repository == 'samuelvazoliveira/detetor-drones' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
