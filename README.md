@@ -40,7 +40,7 @@ Linhas JSON terminadas em `\n`.
 
 ## Estado do projeto
 
-- **Firmware 3.8 e app Android 1.4.** A app recebe alertas, sincroniza a hora e recupera o histórico por Bluetooth. O teste inicial com o hotspot `TELLO-TESTE` confirmou um alerta Wi-Fi no telemóvel.
+- **Firmware 3.8 e app Android 1.5.** A app recebe alertas, sincroniza a hora e recupera o histórico por Bluetooth. O teste inicial com o hotspot `TELLO-TESTE` confirmou um alerta Wi-Fi no telemóvel.
 - **Remote ID.** O CI testa o parser com tramas sintéticas de Wi-Fi beacon, Wi-Fi NAN, BLE 4 e BLE 5 e confirma que uma trama inválida é rejeitada.
 - **Indícios de Wi-Fi e rádio.** O firmware inclui um alerta experimental de provável drone DJI por rádio. A app permite marcar alertas Wi-Fi como «Não é drone» e guarda essa escolha no telemóvel e no detetor.
 - **Relatório PDF.** Distingue os indícios de rádio e Wi-Fi dos registos de Remote ID. Se houver mais de 5.000 alertas no histórico, o PDF indica que a exportação é parcial.

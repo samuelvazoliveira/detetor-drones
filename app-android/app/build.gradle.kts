@@ -11,8 +11,8 @@ android {
         applicationId = "pt.samuel.detetordrones"
         minSdk = 31
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
     }
     // Chave de assinatura fixa, vinda dos Secrets do GitHub (KEYSTORE_B64 / KEYSTORE_PASSWORD).
     // Sem ela, cada compilação usa uma chave nova e as atualizações não instalam por cima.
@@ -26,7 +26,10 @@ android {
         }
     }
     buildTypes {
-        getByName("debug") {
+        // É a versão "release" que se publica: a "debug" fica marcada como depurável no telemóvel.
+        // Sem a chave (pull requests), o APK sai por assinar e serve só para validar a compilação.
+        getByName("release") {
+            isMinifyEnabled = false
             if (ksPath != null) signingConfig = signingConfigs.getByName("fixa")
         }
     }

@@ -36,11 +36,11 @@ jobs:
       - name: Compilar APK
         env:
           KEYSTORE_PASSWORD: ${{ env.ASSINAR_APK == 'true' && secrets.KEYSTORE_PASSWORD || '' }}
-        run: gradle -p app-android assembleDebug --no-daemon
+        run: gradle -p app-android assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: app-detetor-drones
-          path: app-android/app/build/outputs/apk/debug/*.apk
+          path: app-android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
   firmware:
